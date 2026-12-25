@@ -20,33 +20,29 @@
     cacheEls();
     bindGlobalControls();
 
-    try{
-      GEO = await fetch("data/municipios.json").then(r => {
-        if (!r.ok) throw new Error("HTTP " + r.status);
-        return r.json();
-      });
-    }catch(err){
-      console.error("Error cargando municipios.json:", err);
-      toast("No se pudo cargar data/municipios.json. Revisa que el archivo esté en el repo.");
-      GEO = { comunidades: [] };
-    }
+    // Se piden a la vez el mapa de España, la última copia conocida y Google Sheets.
+    const remotePromise = fetchRemoteData();
+    remotePromise.catch(() => {});
 
-    try{
-      const remote = await fetchRemoteData();
-      COUNTS = remote.counts;
-      CUSTOM_LUGARES = remote.lugares;
-    }catch(err){
+    const [geo, copia] = await Promise.all([
+      fetchJson("data/municipios.json").catch(err => {
+        console.error("Error cargando municipios.json:", err);
+        toast("No se pudo cargar data/municipios.json. Revisa que el archivo esté en el repo.");
+        return { comunidades: [] };
+      }),
+      leerCopia()
+    ]);
+    GEO = geo;
+    applyData(copia);
+
+    remotePromise.then(remote => {
+      if (!remote) return;
+      applyData(remote);
+      guardarCopia(remote);
+    }).catch(err => {
       console.error("Error cargando datos de Google Sheets:", err);
-      toast("No se pudieron cargar las cantidades desde Google Sheets. Revisa APPS_SCRIPT_URL y el despliegue del Apps Script.");
-      COUNTS = {};
-      CUSTOM_LUGARES = [];
-    }
-
-    mergeCustomLugares();
-    populateCcaaSelect();
-    renderList();
-    updateHeaderStats();
-    restaurarPaisesConDatos();
+      toast("Google Sheets no responde. Se muestra la última copia guardada.");
+    });
 
     // Carga en segundo plano los grupos internacionales / especiales, sin bloquear el primer render.
     fetch("data/internacional.json")
@@ -246,10 +242,8 @@
       const remote = await fetchRemoteData();
       COUNTS = remote.counts;
       CUSTOM_LUGARES = remote.lugares;
-      mergeCustomLugares();
-      populateCcaaSelect();
-      renderList();
-      if (mapInitialized) refreshMapMarkers();
+      guardarCopia(remote);
+      applyData(remote);
     }catch(err){
       console.error(err);
       els.addPlaceError.textContent = "Error de red al guardar.";
@@ -277,21 +271,77 @@
   }
   function closeModal(){ els.modalOverlay.hidden = true; }
 
-  function tryUnlock(){
+  async function tryUnlock(){
     const val = els.modalInput.value;
-    if (!val) return;
-    window.__CLAVE_PANEL = val;
-    unlocked = true;
-    els.lockBtn.classList.add("unlocked");
-    els.lockBtn.textContent = "🔓 Panel activo";
-    els.addPlaceBtn.hidden = false;
-    closeModal();
+    if (!val || els.modalConfirm.disabled) return;
+    els.modalConfirm.disabled = true;
+    els.modalConfirm.textContent = "Comprobando…";
+    try{
+      const res = await fetch(CONFIG.APPS_SCRIPT_URL, {
+        method: "POST",
+        headers: { "Content-Type": "text/plain;charset=utf-8" },
+        body: JSON.stringify({ accion: "comprobar", clave: val })
+      });
+      const data = await res.json();
+      if (!data.ok){
+        toast(data.error || "Contraseña incorrecta.");
+        return;
+      }
+      window.__CLAVE_PANEL = val;
+      unlocked = true;
+      els.lockBtn.classList.add("unlocked");
+      els.lockBtn.textContent = "🔓 Panel activo";
+      els.addPlaceBtn.hidden = false;
+      closeModal();
+      renderList();
+    }catch(err){
+      console.error(err);
+      toast("No se pudo conectar con Google Sheets.");
+    }finally{
+      els.modalConfirm.disabled = false;
+      els.modalConfirm.textContent = "Entrar";
+    }
+  }
+
+  const CACHE_KEY = "chupitour-datos";
+  const catalogosPedidos = new Set();
+
+  function fetchJson(url){
+    return fetch(url).then(r => {
+      if (!r.ok) throw new Error("HTTP " + r.status);
+      return r.json();
+    });
+  }
+
+  async function leerCopia(){
+    try{
+      const local = JSON.parse(localStorage.getItem(CACHE_KEY));
+      if (local && local.counts) return local;
+    }catch(err){ /* sin copia en este navegador */ }
+    return fetchJson("data/coleccion.json").catch(() => ({ counts: {}, lugares: [] }));
+  }
+
+  function guardarCopia(data){
+    try{ localStorage.setItem(CACHE_KEY, JSON.stringify(data)); }catch(err){ /* almacenamiento bloqueado */ }
+  }
+
+  function applyData(data){
+    COUNTS = data.counts || {};
+    CUSTOM_LUGARES = data.lugares || [];
+    mergeCustomLugares();
+    populateCcaaSelect();
     renderList();
+    if (mapInitialized) refreshMapMarkers();
+    restaurarPaisesConDatos();
+  }
+
+  function esc(s){
+    return String(s).replace(/[&<>"']/g, c => ({ "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#39;" }[c]));
   }
 
   async function fetchRemoteData(){
     if (!CONFIG.APPS_SCRIPT_URL || CONFIG.APPS_SCRIPT_URL.includes("TU_ID_DE_DESPLIEGUE")){
-      return { counts: {}, lugares: [] };
+      return null;
     }
     const res = await fetch(CONFIG.APPS_SCRIPT_URL);
     if (!res.ok) throw new Error("Error al leer datos de Google Sheets");
@@ -326,10 +376,11 @@
     Object.entries(COUNTS).forEach(([id, v]) => {
       if (Number(v) > 0){
         const prefijo = id.split("__")[0];
-        if (PAISES_CATALOGO[prefijo]) prefijos.add(prefijo);
+        if (PAISES_CATALOGO[prefijo] && !catalogosPedidos.has(prefijo)) prefijos.add(prefijo);
       }
     });
     prefijos.forEach(prefijo => {
+      catalogosPedidos.add(prefijo);
       fetch(PAISES_CATALOGO[prefijo])
         .then(r => r.ok ? r.json() : null)
         .then(extra => {
@@ -356,8 +407,8 @@
       if (!porPais[pais][region]) porPais[pais][region] = [];
       porPais[pais][region].push({
         id: l.id, nombre: l.nombre,
-        lat: l.lat != null ? Number(l.lat) : null,
-        lon: l.lon != null ? Number(l.lon) : null
+        lat: l.lat == null || l.lat === "" ? null : Number(l.lat),
+        lon: l.lon == null || l.lon === "" ? null : Number(l.lon)
       });
     });
 
@@ -539,6 +590,13 @@
 
     const isActiveSearch = !!(state.query || state.filter !== "todos" || state.ccaa !== "todas");
     let anyRendered = false;
+    let resultados = 0;
+    if (isActiveSearch){
+      comunidades.forEach(c => c.provincias.forEach(p => p.municipios.forEach(m => {
+        if (matchesFilters(m, [c.nombre, p.nombre])) resultados++;
+      })));
+    }
+    const abrirTodo = resultados <= 400;
 
     comunidades.forEach((ccaa, idx) => {
       const block = document.createElement("div");
@@ -558,15 +616,17 @@
 
         if (provinciasFiltradas.length === 0) return;
         anyRendered = true;
-        block.classList.add("open");
-
         const ccaaConseguidos = ccaa.provincias.reduce((acc, p) =>
           acc + p.municipios.filter(m => Number(COUNTS[m.id]) > 0).length, 0);
         const ccaaTotal = ccaa.provincias.reduce((acc, p) => acc + p.municipios.length, 0);
-        header.innerHTML = `<h2>${ccaa.nombre}</h2><span class="ccaa-meta"><span>${ccaaConseguidos} / ${ccaaTotal}</span><span class="ccaa-caret">›</span></span>`;
-        header.addEventListener("click", () => block.classList.toggle("open"));
-
-        buildMuniGrids(body, provinciasFiltradas);
+        header.innerHTML = `<h2>${esc(ccaa.nombre)}</h2><span class="ccaa-meta"><span>${ccaaConseguidos} / ${ccaaTotal}</span><span class="ccaa-caret">›</span></span>`;
+        let built = false;
+        const abrir = () => {
+          if (!built){ buildMuniGrids(body, provinciasFiltradas); built = true; }
+          block.classList.toggle("open");
+        };
+        header.addEventListener("click", abrir);
+        if (abrirTodo) abrir();
       } else {
         // Modo "explorar todo": solo se cuenta (barato); el contenido de cada país se
         // construye la primera vez que se abre, para no crear ~60.000 elementos de golpe.
@@ -575,7 +635,7 @@
         const ccaaConseguidos = ccaa.provincias.reduce((acc, p) =>
           acc + p.municipios.filter(m => Number(COUNTS[m.id]) > 0).length, 0);
         const ccaaTotal = ccaa.provincias.reduce((acc, p) => acc + p.municipios.length, 0);
-        header.innerHTML = `<h2>${ccaa.nombre}</h2><span class="ccaa-meta"><span>${ccaaConseguidos} / ${ccaaTotal}</span><span class="ccaa-caret">›</span></span>`;
+        header.innerHTML = `<h2>${esc(ccaa.nombre)}</h2><span class="ccaa-meta"><span>${ccaaConseguidos} / ${ccaaTotal}</span><span class="ccaa-caret">›</span></span>`;
 
         let built = false;
         header.addEventListener("click", () => {
@@ -608,8 +668,8 @@
 
     if (unlocked){
       chip.innerHTML = `
-        <span>${m.nombre}</span>
-        <input class="muni-edit" type="number" min="0" value="${cantidad}" aria-label="Cantidad de chupitos en ${m.nombre}">
+        <span>${esc(m.nombre)}</span>
+        <input class="muni-edit" type="number" min="0" value="${cantidad}" aria-label="Cantidad de chupitos en ${esc(m.nombre)}">
         <button class="muni-save" type="button">Guardar</button>`;
       const input = chip.querySelector(".muni-edit");
       const btn = chip.querySelector(".muni-save");
@@ -621,6 +681,7 @@
         btn.textContent = "Guardar";
         if (ok){
           COUNTS[m.id] = val;
+          guardarCopia({ counts: COUNTS, lugares: CUSTOM_LUGARES });
           chip.classList.toggle("filled", val > 0);
           chip.classList.remove("just-saved");
           void chip.offsetWidth;
@@ -632,7 +693,7 @@
         }
       });
     } else {
-      chip.innerHTML = `<span>${m.nombre}</span>` + (cantidad > 0 ? `<span class="muni-badge">${cantidad}</span>` : "");
+      chip.innerHTML = `<span>${esc(m.nombre)}</span>` + (cantidad > 0 ? `<span class="muni-badge">${cantidad}</span>` : "");
     }
     return chip;
   }
@@ -673,7 +734,7 @@
           fillColor: "#17B8A6",
           fillOpacity: 0.9
         });
-        marker.bindPopup(`<p class="popup-title">${m.nombre}</p><p class="popup-count">${cantidad} chupito${cantidad === 1 ? "" : "s"}</p>`);
+        marker.bindPopup(`<p class="popup-title">${esc(m.nombre)}</p><p class="popup-count">${cantidad} chupito${cantidad === 1 ? "" : "s"}</p>`);
         marker.addTo(filledLayer);
       } else if (els.showPendingMap.checked){
         const marker = L.circleMarker([m.lat, m.lon], {
@@ -683,7 +744,7 @@
           fillColor: "#D8D3E4",
           fillOpacity: 0.6
         });
-        marker.bindPopup(`<p class="popup-title">${m.nombre}</p><p>Pendiente</p>`);
+        marker.bindPopup(`<p class="popup-title">${esc(m.nombre)}</p><p>Pendiente</p>`);
         marker.addTo(pendingLayer);
       }
     });
