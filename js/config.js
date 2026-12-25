@@ -3,6 +3,6 @@
 // 2. La CLAVE real de escritura se valida en el propio Apps Script (Propiedades del script),
 //    no aquí. Esto es solo para mostrar/ocultar el panel en el navegador.
 const CONFIG = {
-  APPS_SCRIPT_URL: "https://script.google.com/macros/s/AKfycbxoWyjblAow5CSMxQ5b5WPVUy8ZqHpnjLOIVxiIKKlYwBn4siwejBjyNdfqMSKbgPLi/exec",
+  APPS_SCRIPT_URL: "https://script.google.com/macros/s/AKfycbx4sao1NzZJRJsoJB5rc6hIfoLwqvyg5ulRxY9mtJyinEBuLB2vY6uwFOwup84WkciX/exec",
   NOMBRE_COLECCION: "Chupitour"
 };
